@@ -56,18 +56,22 @@ The rules are written down in [docs/design-system.md](docs/design-system.md).
 The assistant is the only part of the application that spends money, so it has the most
 guards.
 
-- **Credentials stay out of the browser and the repository.** A Google service account with
-  one role (`roles/aiplatform.user`) is mounted as a file outside the image. The server
-  mints a short lived access token from it and caches the token for fifty minutes.
+- **Keyless sign in.** No service account key is used. The Azure VM's managed identity is
+  exchanged through workload identity federation for a Google service account with one
+  role (`roles/aiplatform.user`); the credential config holds no secret. The server mints a
+  short lived access token and caches it for fifty minutes. The old key was deleted on
+  Oct 1 2026.
 - **Read only tools.** The model can call three functions: check availability, list room
   types, read hostel facts. There is no tool that writes.
-- **Four layers of limits.** A per address throttle (6 requests a minute, 12 in ten
-  minutes), a per session daily cap (30 answers), a site wide daily cap (400 answers),
+- **Five layers of limits.** A per address throttle (6 requests a minute), a per session throttle
+  (12 in ten minutes), a per session daily cap (30 answers), a site wide daily cap (400 answers),
   and a hard limit on input length (500 characters), output length (600 tokens) and tool
   steps (3). When a cap is reached the widget shows a plain message. No stack trace, no
   provider error ever reaches the visitor.
 - **Automatic failover.** Two models are configured on the same endpoint. If the first
-  one is rate limited or errors, the SDK retries with the second.
+  one answers 429, 402, a 5xx overload or 404 (a withdrawn model), the request moves to
+  the second. The 404 case is added in `app/Ai/Gateways/VertexGateway.php` (Nov 24 2026),
+  after a withdrawn model turned every question into a 500.
 - **Text only rendering.** Answers are rendered as text. Nothing the model returns is
   treated as HTML.
 - **Short memory.** Six turns of history per session, in the server session, never in the
@@ -115,9 +119,11 @@ Open http://127.0.0.1:8000. The seed creates the demo hostel, nine rooms, six gu
 nine bookings around today's date. Demo sign ins are printed by the seeder; the password
 comes from `HMS_DEMO_PASSWORD` in `.env`.
 
-The assistant needs a Vertex AI project and a service account key. Set `VERTEX_OPENAI_URL`,
-`VERTEX_SA_KEY_PATH` (or `VERTEX_SA_KEY_BASE64`) and keep `HMS_ASSISTANT_ENABLED=true`.
-Without a key the rest of the site runs normally and the widget is hidden.
+The assistant needs a Vertex AI project and Google credentials: a service account key file
+for local work (`VERTEX_SA_KEY_PATH`), or a keyless workload identity federation config,
+base64 encoded in `VERTEX_SA_KEY_BASE64`, as production uses. Set `VERTEX_OPENAI_URL` and
+keep `HMS_ASSISTANT_ENABLED=true`. Without credentials the rest of the site runs normally
+and the widget is hidden.
 
 ## Tests
 
@@ -125,9 +131,9 @@ Without a key the rest of the site runs normally and the widget is hidden.
 php artisan test
 ```
 
-Forty feature tests run against an in memory SQLite database: availability and overlap
-rules, desk booking rules, checkout, guest linking, the assistant's caps and input limits,
-and the disabled mode.
+48 tests run against an in memory SQLite database: availability and overlap rules, desk
+booking rules, checkout, guest linking, the assistant's caps and input limits, the disabled
+mode, and the model failover.
 
 ## Deploy
 
@@ -139,13 +145,14 @@ The repository builds a production image on every push to `main`:
 3. `Deploy` asks Coolify to pull the new image and restart.
 
 The image runs as `www-data`, with opcache on, and at boot it caches configuration,
-routes and views and runs migrations. Configuration comes from environment variables, the
-service account key from a file mount at `/run/secrets/vertex-sa.json`. Behind the
+routes and views and runs migrations. Configuration comes from environment variables,
+including the keyless Google credential config in `VERTEX_SA_KEY_BASE64`. Behind the
 platform proxy the application trusts forwarded headers so it sees `https` and the real
 client address.
 
 For a different host: build with `docker build -t hms .`, run with the variables from
-`.env.example`, point `DB_*` at PostgreSQL, and mount the key file.
+`.env.example`, point `DB_*` at PostgreSQL, and provide Google credentials (a key file for local work, or a
+federation config).
 
 ## Repository layout
 
